@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.0-dev.3 — Mesh references in Unity hierarchies (unreleased)
+
+- Preview and export individual linked meshes from the hierarchy in local coordinates.
+- Distinguish empty references, missing dependencies and collision meshes. Browse all indexed meshes in the same serialized file separately.
+- Include Unity's built-in resource files when scanning game data.
+- Stage FBX exports on the destination drive so cross-drive saves can finish.
+
 ## v1.1.0-dev.2 — Unity GameObject previews (unreleased)
 
 - Preview GameObjects in 3D when they or their children have readable geometry. Use **View hierarchy** for child names, component types and Path IDs.

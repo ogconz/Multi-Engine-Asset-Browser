@@ -13,8 +13,8 @@ from PIL import Image
 
 from skaterxl_core import (
     AssetKey, BundleResolver, Indexer, MissingAsset, SceneExtractor,
-    connect_db, convert_transform, decode_mesh, decode_texture_image, export_glb, export_png, local_transform,
-    query_assets, unity_name, game_data_path,
+    connect_db, convert_transform, decode_mesh, decode_texture_image, export_fbx, export_glb, export_png, local_transform,
+    query_assets, unity_name, game_data_path, meshes_in_file, is_container,
 )
 
 
@@ -205,10 +205,17 @@ class TestCore(unittest.TestCase):
         cab = next(iter(self.data.values())).assets[0]
         root = next(k for k in query_assets(self.db, "ESAccel", "GameObject")[0] if k.path_id == 10)
         resolver = BundleResolver(self.db)
-        with patch.object(cab.objects[22], "parse_as_object", side_effect=ValueError("bad renderer")) as read:
+        mesh_file = list(self.data.values())[1].assets[0]
+        with patch.object(mesh_file.objects[200], "parse_as_object", side_effect=AssertionError) as read:
             kind, rows, warnings = SceneExtractor(resolver).preview_game_object(root, hierarchy_only=True)
             self.assertEqual((kind, len(rows), warnings), ("hierarchy", 3, []))
             read.assert_not_called()
+        linked = rows[1].meshes[0].asset
+        self.assertEqual(linked, AssetKey(list(self.data)[1], "cab-mesh", 200, "Mesh", "ESAccelMeshL"))
+        self.assertEqual(len(SceneExtractor(resolver).extract(linked)[0].geometry), 1)
+        with patch.object(cab.objects[22], "parse_as_object", side_effect=ValueError("bad renderer")):
+            _, rows, _ = SceneExtractor(resolver).preview_game_object(root, hierarchy_only=True)
+            self.assertIn("bad renderer", rows[1].meshes[0].issue)
             kind, scene, warnings = SceneExtractor(resolver).preview_game_object(root)
             self.assertEqual((kind, len(scene.geometry)), ("scene", 1))
             self.assertIn("cannot read SkinnedMeshRenderer #22", str(warnings))
@@ -222,6 +229,74 @@ class TestCore(unittest.TestCase):
         kind, rows, warnings = SceneExtractor(resolver).preview_game_object(root)
         self.assertEqual((kind, len(rows)), ("hierarchy", 3))
         self.assertIn("Unresolved CAB: cab-mesh", str(warnings))
+
+        link = rows[1].meshes[0]
+        self.assertEqual(link.path_id, 200)
+        self.assertIsNone(link.asset)
+        self.assertIn("Unresolved CAB", link.issue)
+
+    def test_named_mesh_child_with_empty_renderer_has_no_export_target(self):
+        cab = next(iter(self.data.values())).assets[0]
+        cab.objects[20]._value.m_Name = "Mesh"
+        cab.objects[22]._value.m_Mesh = PPtr(0, 0)
+        Indexer(self.root, self.db).scan()
+        resolver = BundleResolver(self.db)
+        key = AssetKey(next(iter(self.data)), cab.name, 20, "GameObject", "Mesh")
+        kind, rows, messages = SceneExtractor(resolver).preview_game_object(key)
+        self.assertEqual(kind, "hierarchy")
+        link = rows[0].meshes[0]
+        self.assertEqual(link.source, "SkinnedMeshRenderer #22")
+        self.assertIsNone(link.asset)
+        self.assertIn("Path ID 0", link.issue)
+        self.assertIn("No saved mesh assigned", str(messages))
+        with self.assertRaisesRegex(MissingAsset, "No saved mesh assigned"):
+            SceneExtractor(resolver).extract(key)
+
+    def test_collision_mesh_is_separate_from_render_geometry(self):
+        cab = next(iter(self.data.values())).assets[0]
+        cab.objects[22].type.name = "MeshCollider"
+        Indexer(self.root, self.db).scan()
+        resolver = BundleResolver(self.db)
+        key = AssetKey(next(iter(self.data)), cab.name, 20, "GameObject", "Part")
+        kind, rows, _ = SceneExtractor(resolver).preview_game_object(key)
+        self.assertEqual(kind, "hierarchy")
+        link = rows[0].meshes[0]
+        self.assertEqual(link.asset.path_id, 200)
+        self.assertIn("MeshCollider", link.source)
+        with self.assertRaises(MissingAsset):
+            SceneExtractor(resolver).extract(key)
+
+    def test_same_file_mesh_list_and_local_link_use_exact_bundle(self):
+        cab = next(iter(self.data.values())).assets[0]
+        cab.objects[22]._value.m_Mesh = PPtr(0, 200)
+        cab.objects[200] = FakeReader("Mesh", 200, None, cab, "Local")
+        Indexer(self.root, self.db).scan()
+        key = AssetKey(next(iter(self.data)), "cab-prefab", 20, "GameObject", "Part")
+        resolver = BundleResolver(self.db)
+        resolver.cabs[key.cab] = list(self.data)[1]
+        _, rows, _ = SceneExtractor(resolver).preview_game_object(key, hierarchy_only=True)
+        local = AssetKey(key.bundle, key.cab, 200, "Mesh", "Local")
+        self.assertEqual(rows[0].meshes[0].asset, local)
+        self.assertEqual(meshes_in_file(self.db, key), [local])
+
+    def test_unity_resource_containers(self):
+        self.assertTrue(is_container(Path("Resources/unity default resources")))
+        self.assertTrue(is_container(Path("Resources/unity_builtin_extra")))
+        self.assertFalse(is_container(Path("sharedassets1.assets.resS")))
+
+    def test_fbx_staged_on_destination_volume(self):
+        target = self.root / "exports" / "part.fbx"
+        scene = trimesh.Scene(trimesh.creation.box())
+
+        def fake_blender(command, **kwargs):
+            staged = Path(command[-1])
+            self.assertEqual(staged.parent.parent, target.parent.resolve())
+            staged.write_bytes(b"FBX")
+            return types.SimpleNamespace(returncode=0)
+
+        with patch("skaterxl_core.subprocess.run", side_effect=fake_blender):
+            export_fbx(scene, target, sys.executable, Path("blender_convert.py"))
+        self.assertEqual(target.read_bytes(), b"FBX")
 
     def test_game_data_path_finds_parent(self):
         skater_data = self.root / "SkaterXL_Data"

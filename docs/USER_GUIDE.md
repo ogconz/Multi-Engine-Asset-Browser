@@ -54,6 +54,14 @@ The **official UE Viewer** provides `-list`, `-export`, `-gltf`, `-png` and `-pa
 4. Select a GameObject and click **Preview GameObject** or double-click the row. MEAB opens the 3D view when it finds readable triangles on the object or its children. Otherwise it shows the hierarchy and any reference or decoding errors. Select **View hierarchy** to browse child names, component types and Path IDs directly.
 5. Use **Export GLB/FBX** for meshes and GameObjects with geometry. Select a `Texture2D` to **Export PNG** or preview then save.
 
+### Working with mesh references
+
+In **View hierarchy**, select a row with a mesh reference. Double-click to preview it or use **Export GLB** or **Export FBX** for that individual mesh in local coordinates. Export the parent GameObject to keep its assembled parts, transforms and supported materials. Collision meshes are labeled separately and excluded from visual model exports.
+
+A child named `Mesh` can have an empty renderer. **Path ID 0** means the component has no saved mesh assigned. A game may generate or assign geometry at runtime. An unresolved reference with a nonzero ID can indicate a missing dependency. Scan the full game data directory, including its Resources folder.
+
+**All meshes in this file** lists the meshes indexed in that specific serialized file. They may belong to other objects. To search other files, use the main window's **Mesh** filter.
+
 This is the same UnityPy-based extractor, cross-bundle CAB resolver, separate 3D window, GLB/FBX conversion and PNG export from v1.1. Other Unity games can be scanned when they use a UnityPy-supported serialized format; support is not guaranteed for unusual/custom/encrypted archive formats.
 
 ## Unreal Engine (Session: Skate Sim)
