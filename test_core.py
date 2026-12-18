@@ -161,6 +161,68 @@ class TestCore(unittest.TestCase):
         self.assertIn("cab-mesh", str(raised.exception))
         self.assertIn("complete Unity *_Data", str(raised.exception))
 
+    def test_ui_hierarchy_skips_script_payloads_but_keeps_component_ids(self):
+        cab = next(iter(self.data.values())).assets[0]
+        cab.objects[10]._value = go("Header", 11, 12)
+        cab.objects[11].type.name = "RectTransform"
+        cab.objects[11]._value = trans(10, [PPtr(0, 21)])
+        cab.objects[20]._value = go("Text", 21, 12)
+        cab.objects[21].type.name = "RectTransform"
+        cab.objects[21]._value = trans(20, [PPtr(0, 11)])  # cyclic edge
+        cab.objects[12] = FakeReader("MonoBehaviour", 12, None, cab)
+        Indexer(self.root, self.db).scan()
+        key = AssetKey(next(iter(self.data)), cab.name, 10, "GameObject", "Header")
+        resolver = BundleResolver(self.db)
+        error = ValueError("Expected to read 136 bytes, but only read 32 bytes")
+        with patch.object(cab.objects[12], "parse_as_object", side_effect=error) as parse:
+            kind, rows, messages = SceneExtractor(resolver).preview_game_object(key)
+            self.assertEqual(kind, "hierarchy")
+            self.assertEqual([(r.depth, r.name) for r in rows], [(0, "Header"), (1, "Text")])
+            self.assertIn("MonoBehaviour #12", rows[0].components)
+            self.assertNotIn("32 bytes", str(messages))
+            with self.assertRaises(MissingAsset):
+                SceneExtractor(resolver).extract(key)
+            parse.assert_not_called()
+
+    def test_static_mesh_with_script_and_legacy_components(self):
+        cab = next(iter(self.data.values())).assets[0]
+        cab.objects[20]._value.m_Component = [
+            (4, PPtr(0, 21)), {"component": {"m_PathID": 23}}, PPtr(0, 22), component(PPtr(0, 24))]
+        cab.objects[22].type.name = "MeshFilter"
+        cab.objects[23] = FakeReader("MonoBehaviour", 23, None, cab)
+        cab.objects[24] = FakeReader("MeshRenderer", 24, types.SimpleNamespace(m_Materials=[]), cab)
+        Indexer(self.root, self.db).scan()
+        key = next(x for x in query_assets(self.db, "ESAccel_L", "GameObject")[0] if x.path_id == 20)
+        resolver = BundleResolver(self.db)
+        with patch.object(cab.objects[23], "parse_as_object", side_effect=ValueError("script")) as script:
+            kind, scene, warnings = SceneExtractor(resolver).preview_game_object(key)
+            self.assertEqual((kind, len(scene.geometry), warnings), ("scene", 1, []))
+            self.assertEqual(len(SceneExtractor(resolver).extract(key)[0].geometry), 1)
+            script.assert_not_called()
+
+    def test_inspection_skips_mesh_data_and_preview_reports_broken_renderer(self):
+        Indexer(self.root, self.db).scan()
+        cab = next(iter(self.data.values())).assets[0]
+        root = next(k for k in query_assets(self.db, "ESAccel", "GameObject")[0] if k.path_id == 10)
+        resolver = BundleResolver(self.db)
+        with patch.object(cab.objects[22], "parse_as_object", side_effect=ValueError("bad renderer")) as read:
+            kind, rows, warnings = SceneExtractor(resolver).preview_game_object(root, hierarchy_only=True)
+            self.assertEqual((kind, len(rows), warnings), ("hierarchy", 3, []))
+            read.assert_not_called()
+            kind, scene, warnings = SceneExtractor(resolver).preview_game_object(root)
+            self.assertEqual((kind, len(scene.geometry)), ("scene", 1))
+            self.assertIn("cannot read SkinnedMeshRenderer #22", str(warnings))
+            self.assertIn("bad renderer", str(warnings))
+
+    def test_unresolved_mesh_keeps_hierarchy_and_diagnostics(self):
+        Indexer(self.root, self.db).scan()
+        root = next(k for k in query_assets(self.db, "ESAccel", "GameObject")[0] if k.path_id == 10)
+        resolver = BundleResolver(self.db)
+        del resolver.cabs["cab-mesh"]
+        kind, rows, warnings = SceneExtractor(resolver).preview_game_object(root)
+        self.assertEqual((kind, len(rows)), ("hierarchy", 3))
+        self.assertIn("Unresolved CAB: cab-mesh", str(warnings))
+
     def test_game_data_path_finds_parent(self):
         skater_data = self.root / "SkaterXL_Data"
         nested = skater_data / "StreamingAssets" / "aa" / "Windows" / "StandaloneWindows64"

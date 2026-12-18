@@ -33,6 +33,6 @@ Compatibility is based on publicly documented engine formats and community testi
 
 ## Other Unity and Unreal games
 
-When browsing **any Unity game**, select its installation folder or its own `<GameName>_Data` directory. The app scans that game's serialized assets and resolves references wherever possible. A `GameObject` row does not necessarily contain extractable geometry: search for `Mesh` assets if a car or scene hierarchy reports no triangles. Some models are assembled dynamically at runtime and cannot be reconstructed from their `GameObject` record alone.
+When browsing **any Unity game**, select its installation folder or its own `<GameName>_Data` directory. The app scans that game's serialized assets and resolves references wherever possible. Use **Preview GameObject** for 3D geometry or **View hierarchy** to inspect children and component IDs. UI elements and empty parents without readable triangles open in the hierarchy view. Missing dependencies appear below the tree. Some models are assembled dynamically at runtime and cannot be reconstructed from their `GameObject` record alone.
 
 Engine compatibility varies by asset version and format; `ue4.27` is a **Session-specific example**, not a recommended default for all Unreal games. Keep the UE override empty for other games until you know the engine version. Some PAK archives are not encrypted and need no AES key. Unreal Engine 5 I/O Store `.utoc/.ucas` is not supported by the current backend.
