@@ -51,7 +51,8 @@ The **official UE Viewer** provides `-list`, `-export`, `-gltf`, `-png` and `-pa
 1. Set **Engine: Auto** or **Unity**.
 2. Select the Unity game root or game `_Data` folder. For Skater XL, use the complete `D:\SteamLibrary\steamapps\common\Skater XL\SkaterXL_Data` folder, not only the individual assetbundle folder.
 3. Click **Scan / Refresh**. Search for an asset name; filter to **Mesh**, **GameObject**, or **Texture2D**.
-4. Select a mesh/GameObject and click **Preview in 3D** or **Export GLB/FBX**. Select a `Texture2D` to **Export PNG** or preview then save.
+4. Select a GameObject and click **Preview GameObject** or double-click the row. MEAB opens the 3D view when it finds readable triangles on the object or its children. Otherwise it shows the hierarchy and any reference or decoding errors. Select **View hierarchy** to browse child names, component types and Path IDs directly.
+5. Use **Export GLB/FBX** for meshes and GameObjects with geometry. Select a `Texture2D` to **Export PNG** or preview then save.
 
 This is the same UnityPy-based extractor, cross-bundle CAB resolver, separate 3D window, GLB/FBX conversion and PNG export from v1.1. Other Unity games can be scanned when they use a UnityPy-supported serialized format; support is not guaranteed for unusual/custom/encrypted archive formats.
 

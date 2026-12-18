@@ -264,7 +264,7 @@ def error_summary(db_path: Path, limit: int = 8) -> list[str]:
 
 
 def _pptr_id(ptr) -> int:
-    return int(getattr(ptr, "m_PathID", 0) or 0)
+    return int(_attr(ptr, "m_PathID", 0) or 0)
 
 
 def _attr(obj, attr: str, default=None):
@@ -324,7 +324,7 @@ class BundleResolver:
         path_id = _pptr_id(ptr)
         if path_id == 0:
             return None
-        fileid = int(getattr(ptr, "m_FileID", 0) or 0)
+        fileid = int(_attr(ptr, "m_FileID", 0) or 0)
         owner_file = owner_reader.assets_file
         if fileid == 0:
             target_file = owner_file
@@ -501,6 +501,14 @@ def decode_mesh(reader, materials=None) -> list[trimesh.Trimesh]:
     return pieces
 
 
+@dataclass(frozen=True)
+class HierarchyRow:
+    depth: int
+    name: str
+    path_id: int
+    components: tuple[str, ...]
+
+
 class SceneExtractor:
     """Build a *static* trimesh.Scene from Unity meshes and GameObject hierarchies."""
 
@@ -511,6 +519,7 @@ class SceneExtractor:
         self.scene = trimesh.Scene()
         self.geometry_count = 0
         self.node_count = 0
+        self.hierarchy: list[HierarchyRow] = []
 
     def _build_reader(self, key: AssetKey):
         return self.resolver.lookup(key)
@@ -524,6 +533,8 @@ class SceneExtractor:
         except Exception as e:
             self.messages.append(f"Failed mesh {label}: {type(e).__name__}: {e}")
             return
+        if not pieces:
+            self.messages.append(f"{label}: the referenced mesh contains no readable triangles.")
         for i, mesh in enumerate(pieces):
             idx = self.geometry_count
             self.scene.add_geometry(
@@ -534,7 +545,7 @@ class SceneExtractor:
             )
             self.geometry_count += 1
 
-    def _visit_game_object(self, reader, parent_matrix, depth=0):
+    def _visit_game_object(self, reader, parent_matrix, depth=0, *, hierarchy_only=False):
         if depth > 100 or self.node_count > 3000:
             self.messages.append("Object hierarchy too deep/large; stopped traversing.")
             return
@@ -546,50 +557,55 @@ class SceneExtractor:
         game_object = reader.parse_as_object()
         obj_name = str(_attr(game_object, "m_Name", f"GameObject_{reader.path_id}"))
         components = []
+        labels = []
         for pair in _attr(game_object, "m_Component", []) or []:
-            ptr = pair[1] if isinstance(pair, (tuple, list)) else _attr(pair, "component", _attr(pair, "m_Component"))
-            if not ptr or _pptr_id(ptr) == 0:
+            try:
+                ptr = (pair[1] if isinstance(pair, (tuple, list))
+                       else _attr(pair, "component", _attr(pair, "m_Component", pair)))
+                if not _pptr_id(ptr):
+                    continue
+                component_reader = self.resolver.resolve(reader, ptr)
+            except Exception as e:
+                self.messages.append(f"{obj_name}: unresolved component: {e}")
+                continue
+            typ = component_reader.type.name
+            labels.append(f"{typ} #{component_reader.path_id}")
+            # Custom MonoBehaviour payloads can lack type trees. Reading just
+            # the standard header then fails UnityPy's byte-count check.
+            # Keep strict reads for geometry and never deserialize scripts.
+            if typ not in ("Transform", "RectTransform") and (
+                hierarchy_only or typ not in ("MeshFilter", "MeshRenderer", "SkinnedMeshRenderer")
+            ):
                 continue
             try:
-                component_reader = self.resolver.resolve(reader, ptr)
-                components.append((component_reader.type.name, component_reader, component_reader.parse_as_object()))
+                components.append((typ, component_reader, component_reader.parse_as_object()))
             except Exception as e:
-                self.messages.append(f"{obj_name}: component not found: {e}")
+                self.messages.append(f"{obj_name}: cannot read {typ} #{component_reader.path_id}: {e}")
+        self.hierarchy.append(HierarchyRow(depth, obj_name, reader.path_id, tuple(labels)))
         transform_info = next(((r, d) for typ, r, d in components if typ in ("Transform", "RectTransform")), None)
         own_matrix = parent_matrix
         if transform_info:
             _trans_reader, transform = transform_info
             own_matrix = parent_matrix @ local_transform(transform)
-        mesh_filter = next(((r, d) for typ, r, d in components if typ == "MeshFilter"), None)
         mesh_renderer = next(((r, d) for typ, r, d in components if typ == "MeshRenderer"), None)
-        if mesh_filter:
-            filter_reader, filter_obj = mesh_filter
-            ref = _attr(filter_obj, "m_Mesh")
-            if _pptr_id(ref):
-                try:
-                    mesh_reader = self.resolver.resolve(filter_reader, ref)
-                    render_reader, render_obj = mesh_renderer if mesh_renderer else (None, None)
-                    self._add_mesh(
-                        mesh_reader, obj_name, own_matrix,
-                        _attr(render_obj, "m_Materials", []) if render_obj else [], render_reader,
-                    )
-                except MissingAsset as e:
-                    self.messages.append(f"{obj_name}: {e}")
-        for typ, renderer_reader, renderer in components:
-            if typ != "SkinnedMeshRenderer":
+        for typ, owner, data in components:
+            if typ not in ("MeshFilter", "SkinnedMeshRenderer"):
                 continue
-            mesh_ptr = _attr(renderer, "m_Mesh")
+            mesh_ptr = _attr(data, "m_Mesh")
             if not _pptr_id(mesh_ptr):
                 continue
+            renderer_reader, renderer = ((owner, data) if typ == "SkinnedMeshRenderer"
+                                         else mesh_renderer or (None, None))
             try:
-                mesh_reader = self.resolver.resolve(renderer_reader, mesh_ptr)
+                mesh_reader = self.resolver.resolve(owner, mesh_ptr)
                 self._add_mesh(
                     mesh_reader, obj_name, own_matrix,
                     _attr(renderer, "m_Materials", []), renderer_reader,
                 )
-                self.messages.append("SkinnedMeshRenderer: static bind/rest-pose geometry only (no rig/animation).")
-            except MissingAsset as e:
-                self.messages.append(f"{obj_name}: {e}")
+                if typ == "SkinnedMeshRenderer":
+                    self.messages.append("SkinnedMeshRenderer: static bind/rest-pose geometry only (no rig/animation).")
+            except Exception as e:
+                self.messages.append(f"{obj_name}: {typ} mesh #{_pptr_id(mesh_ptr)}: {e}")
         if transform_info:
             trans_reader, transform = transform_info
             for child_ptr in _attr(transform, "m_Children", []) or []:
@@ -601,9 +617,19 @@ class SceneExtractor:
                     child_go_ptr = _attr(child_trans, "m_GameObject")
                     child_go_reader = self.resolver.resolve(child_trans_reader, child_go_ptr)
                     if child_go_reader:
-                        self._visit_game_object(child_go_reader, own_matrix, depth+1)
+                        self._visit_game_object(child_go_reader, own_matrix, depth+1, hierarchy_only=hierarchy_only)
                 except Exception as e:
                     self.messages.append(f"{obj_name}: missing child: {e}")
+
+    def preview_game_object(self, key: AssetKey, *, hierarchy_only=False):
+        """Return a 3D scene when possible, or the actual hierarchy for inspection."""
+        self._visit_game_object(self._build_reader(key), np.eye(4), hierarchy_only=hierarchy_only)
+        warnings = list(dict.fromkeys(self.messages))
+        if self.geometry_count:
+            return "scene", self.scene, warnings
+        if not hierarchy_only:
+            warnings.insert(0, "No 3D triangles were loaded. Showing the GameObject hierarchy.")
+        return "hierarchy", self.hierarchy, warnings
 
     def extract(self, key: AssetKey):
         reader = self._build_reader(key)

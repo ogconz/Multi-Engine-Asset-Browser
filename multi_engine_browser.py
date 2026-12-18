@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSplitter, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import numpy as np
@@ -171,18 +171,23 @@ class AssetThread(QThread):
                 self.ready.emit(self.asset, self.target, warnings, 'saved')
                 return
             resolver = BundleResolver(self.db)
-            reader = resolver.lookup(self.asset)
             if self.mode == 'png' and self.asset.type != 'Texture2D':
                 raise ValueError('Select a Texture2D to export a PNG')
             if self.asset.type in IMAGE_TYPES and self.mode in ('preview', 'png'):
-                image = decode_texture_image(reader)
+                image = decode_texture_image(resolver.lookup(self.asset))
                 if self.mode == 'png':
                     export_png(image, self.target)
                     self.ready.emit(self.asset, self.target, [], 'saved')
                 else:
                     self.ready.emit(self.asset, image, [], 'image')
                 return
-            scene, warnings = SceneExtractor(resolver).extract(self.asset)
+            extractor = SceneExtractor(resolver)
+            if self.asset.type == 'GameObject' and self.mode in ('preview', 'inspect'):
+                kind, result, warnings = extractor.preview_game_object(
+                    self.asset, hierarchy_only=self.mode == 'inspect')
+                self.ready.emit(self.asset, result, warnings, kind)
+                return
+            scene, warnings = extractor.extract(self.asset)
             if self.mode == 'glb':
                 export_glb(scene, self.target)
                 self.ready.emit(self.asset, self.target, warnings, 'saved')
@@ -391,6 +396,43 @@ class ReplaceAssetDialog(QDialog):
         if yes == QMessageBox.StandardButton.Yes:
             if self.browser.start_texture_change(self.asset, restore=True):
                 self.accept()
+
+
+class HierarchyWindow(QWidget):
+    """Browse serialized Unity objects and component IDs without a 3D viewport."""
+
+    def __init__(self, asset, rows, warnings):
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(f'GameObject hierarchy | {asset.name}')
+        self.resize(960, 600)
+        layout = QVBoxLayout(self)
+        summary = QLabel()
+        summary.setTextFormat(Qt.TextFormat.PlainText)
+        summary.setText(f'GameObjects  {len(rows):,}   •   {Path(asset.bundle).name}   •   {asset.cab}')
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        tree = QTreeWidget()
+        tree.setHeaderLabels(['GameObject', 'Path ID', 'Components and Path IDs'])
+        tree.setColumnWidth(0, 285)
+        tree.setColumnWidth(1, 180)
+        tree.setWordWrap(True)
+        tree.setAlternatingRowColors(True)
+        tree.setStyleSheet('QTreeWidget { alternate-background-color: #1c2531; }'
+                           'QTreeWidget::item { padding: 4px; }')
+        parents = [tree.invisibleRootItem()]
+        for row in rows:
+            del parents[row.depth + 1:]
+            item = QTreeWidgetItem(parents[-1], [row.name, str(row.path_id), '\n'.join(row.components)])
+            parents.append(item)
+        tree.expandToDepth(1)
+        layout.addWidget(tree, 1)
+        if warnings:
+            notes = QPlainTextEdit()
+            notes.setReadOnly(True)
+            notes.setPlainText('\n'.join(warnings))
+            notes.setMaximumHeight(135)
+            layout.addWidget(notes)
 
 
 class ModelWindow(QMainWindow):
@@ -1050,7 +1092,8 @@ class MainWindow(QMainWindow):
         if self.engine == 'Unreal':
             self.details.setPlainText(unreal_asset_details(key))
         else:
-            mode = ('3D preview, GLB/FBX' if key.type in MODEL_TYPES else
+            mode = ('Hierarchy, 3D preview and GLB/FBX when geometry is available' if key.type == 'GameObject' else
+                    '3D preview, GLB/FBX' if key.type in MODEL_TYPES else
                     '2D preview, PNG' if key.type == 'Texture2D' else 'Indexed')
             self.details.setPlainText(
                 f'Name:       {key.name}\nType:       {key.type}\nBundle:     {key.bundle}\n'
@@ -1064,11 +1107,15 @@ class MainWindow(QMainWindow):
         busy = bool(self.batch_worker) or any(w and w.isRunning() for w in (self.current_worker, self.scanner))
         identifying = bool(self.inspector and self.inspector.isRunning())
         self.replace_button.setEnabled(bool(key and replacement_kind(self.engine, key.type) and not busy and not identifying))
-        self.inspect_button.setEnabled(bool(key and self.engine == 'Unreal' and not busy and not identifying))
-        self.inspect_button.setVisible(self.engine == 'Unreal')
+        game_object = bool(key and self.engine == 'Unity' and key.type == 'GameObject')
+        inspectable = self.engine == 'Unreal' or game_object
+        self.inspect_button.setText('View hierarchy' if game_object else 'Inspect package objects')
+        self.inspect_button.setEnabled(bool(key and inspectable and not busy and not identifying))
+        self.inspect_button.setVisible(inspectable)
         self.preview_button.setEnabled(bool(key and ui_can_preview(self.engine, key.type) and not busy))
         img = bool(key and key.type in IMAGE_TYPES)
-        self.preview_button.setText('Preview texture' if img else 'Preview in 3D / texture')
+        self.preview_button.setText('Preview GameObject' if game_object else
+                                    'Preview texture' if img else 'Preview in 3D / texture')
         for kind, button in [('glb', self.glb_button), ('fbx', self.fbx_button), ('png', self.png_button)]:
             if many:
                 allowed = can_batch_export(self.engine, keys, self.type_combo.currentText(), kind)
@@ -1103,6 +1150,9 @@ class MainWindow(QMainWindow):
 
     def inspect(self):
         key = self.selected_key()
+        if key and self.engine == 'Unity' and key.type == 'GameObject':
+            self.launch_task(key, 'inspect')
+            return
         if not key or self.engine != 'Unreal':
             return
         umodel = self._require_umodel()
@@ -1312,6 +1362,12 @@ class MainWindow(QMainWindow):
             self.status.setText(f'Found {len(result):,} objects in {key.name}. Select a StaticMesh / SkeletalMesh / Texture2D child.')
             self.details.setPlainText(unreal_asset_details(key) + '\n\nIdentified objects:\n' +
                                       '\n'.join(f'{typ}  {name}' for _, typ, name in result[:120]))
+        elif kind == 'hierarchy':
+            win = HierarchyWindow(key, result, warnings)
+            self.viewers.append(win)
+            win.destroyed.connect(lambda *_: self._forget_viewer(win))
+            win.show()
+            self.status.setText(f'GameObject hierarchy loaded: {key.name}')
         elif kind == 'scene':
             try:
                 win = ModelWindow(key, result, warnings)

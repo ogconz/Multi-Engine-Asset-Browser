@@ -37,7 +37,7 @@ class ReleaseToolingTests(unittest.TestCase):
         self.assertIn(('--exclude-module', 'fmod_toolkit'), flags)
         self.assertIn(('--exclude-module', 'pyfmodex'), flags)
         self.assertIn(('--runtime-hook', str(build_exe.ROOT / 'tools' / 'runtime-hooks' / 'disable_unused_fmod.py')), flags)
-        self.assertEqual(__version__, '1.1.0-dev.1')
+        self.assertEqual(__version__, '1.1.0-dev.2')
         self.assertEqual(command[-1], str(build_exe.ROOT / 'multi_engine_browser.py'))
 
     def test_runtime_hook_skips_fmod_audio_for_texture_previews(self):

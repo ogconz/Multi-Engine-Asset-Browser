@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.0-dev.2 — Unity GameObject previews (unreleased)
+
+- Preview GameObjects in 3D when they or their children have readable geometry. Use **View hierarchy** for child names, component types and Path IDs.
+- Skip script payloads during geometry loading to prevent misleading 32-byte read errors when custom script type information is missing.
+- Open the hierarchy for objects without readable triangles and keep dependency and decoding errors visible. GLB and FBX exports still require geometry.
+
 ## v1.1.0-dev.1 — Experimental replacement workflow (NOT RELEASED)
 
 - Add **Replace Mesh / Texture...** to the Windows browser for supported asset types.
