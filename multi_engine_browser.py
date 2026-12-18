@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSplitter, QTableWidget, QTableWidgetItem,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import numpy as np
@@ -34,7 +34,7 @@ from skaterxl_core import (
     BundleResolver, IMAGE_TYPES, Indexer, MODEL_TYPES,
     SceneExtractor, decode_texture_image, default_cache_path, error_summary,
     export_fbx, export_glb, export_png, find_blender_exe,
-    known_types, query_assets,
+    known_types, meshes_in_file, query_assets,
 )
 from unreal_core import (
     UE_IMAGE_TYPES, UE_MODEL_TYPES, UE_PACKAGE_TYPE, UnrealExtractor,
@@ -399,40 +399,132 @@ class ReplaceAssetDialog(QDialog):
 
 
 class HierarchyWindow(QWidget):
-    """Browse serialized Unity objects and component IDs without a 3D viewport."""
+    """Inspect renderer links separately from other meshes in the same file."""
 
-    def __init__(self, asset, rows, warnings):
+    mesh_action = Signal(object, str)
+
+    def __init__(self, asset, rows, warnings, db):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(f'GameObject hierarchy | {asset.name}')
-        self.resize(960, 600)
+        self.resize(1090, 660)
+        self.asset, self.db = asset, db
         layout = QVBoxLayout(self)
         summary = QLabel()
         summary.setTextFormat(Qt.TextFormat.PlainText)
-        summary.setText(f'GameObjects  {len(rows):,}   •   {Path(asset.bundle).name}   •   {asset.cab}')
+        linked = sum(link.asset is not None for row in rows for link in row.meshes)
+        summary.setText(f'{len(rows):,} GameObjects   •   {linked:,} resolved mesh links   •   '
+                        f'{Path(asset.bundle).name}   •   {asset.cab}')
         summary.setWordWrap(True)
         layout.addWidget(summary)
-        tree = QTreeWidget()
-        tree.setHeaderLabels(['GameObject', 'Path ID', 'Components and Path IDs'])
-        tree.setColumnWidth(0, 285)
-        tree.setColumnWidth(1, 180)
-        tree.setWordWrap(True)
-        tree.setAlternatingRowColors(True)
-        tree.setStyleSheet('QTreeWidget { alternate-background-color: #1c2531; }'
-                           'QTreeWidget::item { padding: 4px; }')
-        parents = [tree.invisibleRootItem()]
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.tree = QTreeWidget()
+        self.files = QTreeWidget()
+        for tree in (self.tree, self.files):
+            tree.setWordWrap(True)
+            tree.setAlternatingRowColors(True)
+            tree.setStyleSheet('QTreeWidget { alternate-background-color: #1c2531; }'
+                               'QTreeWidget::item { padding: 4px; }')
+        self.tabs.addTab(self.tree, 'GameObject hierarchy')
+        self.tabs.addTab(self.files, 'All meshes in this file')
+        self.tree.setHeaderLabels(['GameObject / mesh', 'Path ID', 'Components', 'Mesh reference'])
+        for col, width in enumerate((255, 170, 265)):
+            self.tree.setColumnWidth(col, width)
+        self.files.setHeaderLabels(['Mesh', 'Path ID', 'Serialized file'])
+        self.files.setColumnWidth(0, 400)
+        self.files.setColumnWidth(1, 200)
+        self.files_loaded = False
+        parents = [self.tree.invisibleRootItem()]
+        first = None
         for row in rows:
             del parents[row.depth + 1:]
             item = QTreeWidgetItem(parents[-1], [row.name, str(row.path_id), '\n'.join(row.components)])
             parents.append(item)
-        tree.expandToDepth(1)
-        layout.addWidget(tree, 1)
-        if warnings:
-            notes = QPlainTextEdit()
-            notes.setReadOnly(True)
-            notes.setPlainText('\n'.join(warnings))
-            notes.setMaximumHeight(135)
-            layout.addWidget(notes)
+            for link in row.meshes:
+                target = link.asset
+                label = 'Collision mesh' if link.source.startswith('MeshCollider') else 'Mesh'
+                detail = (f'{label}  {target.name}  #{target.path_id}' if target else
+                          f'{label} #{link.path_id} unavailable' if link.path_id else link.issue)
+                if link.issue and link.path_id:
+                    detail += '\n' + link.issue.splitlines()[0]
+                node = item
+                if len(row.meshes) > 1:
+                    node = QTreeWidgetItem(item, [label, str(link.path_id or ''), link.source])
+                node.setText(3, detail)
+                node.setToolTip(3, link.issue or (target.bundle if target else detail))
+                node.setForeground(3, QColor('#edc17b' if link.issue else '#92dda9'))
+                if target:
+                    node.setData(0, Qt.ItemDataRole.UserRole, target)
+                    if first is None:
+                        first = node
+        self.tree.expandToDepth(1)
+        if first is not None:
+            self.tree.setCurrentItem(first)
+        self.hint = QLabel()
+        self.hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+        self.notes = QPlainTextEdit()
+        self.notes.setReadOnly(True)
+        self.notes.setPlainText('\n'.join(warnings))
+        self.notes.setMaximumHeight(110)
+        self.notes.setVisible(bool(warnings))
+        layout.addWidget(self.notes)
+        actions = QHBoxLayout()
+        self.buttons = []
+        for mode, title in [('preview', 'Preview mesh'), ('glb', 'Export GLB'), ('fbx', 'Export FBX')]:
+            button = QPushButton(title)
+            if mode == 'preview':
+                button.setObjectName('primary')
+            button.clicked.connect(lambda checked=False, m=mode: self.request_mesh(m))
+            actions.addWidget(button)
+            self.buttons.append(button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.tabs.currentChanged.connect(self.refresh_selection)
+        for tree in (self.tree, self.files):
+            tree.currentItemChanged.connect(self.refresh_selection)
+            tree.itemDoubleClicked.connect(lambda *_: self.request_mesh('preview'))
+        self.refresh_selection()
+
+    def selected_mesh(self):
+        item = self.tabs.currentWidget().currentItem()
+        return item.data(0, Qt.ItemDataRole.UserRole) if item else None
+
+    def request_mesh(self, mode):
+        mesh = self.selected_mesh()
+        if mesh is not None:
+            self.mesh_action.emit(mesh, mode)
+
+    def refresh_selection(self, *_):
+        browsing = self.tabs.currentWidget() is self.files
+        if browsing and not self.files_loaded:
+            try:
+                keys = meshes_in_file(self.db, self.asset)
+            except Exception as exc:
+                self.hint.setText(f'Cannot read the mesh index: {exc}')
+                for button in self.buttons:
+                    button.setEnabled(False)
+                return
+            self.files_loaded = True
+            for key in keys:
+                item = QTreeWidgetItem(self.files, [key.name, str(key.path_id), key.cab])
+                item.setData(0, Qt.ItemDataRole.UserRole, key)
+            self.tabs.setTabText(1, f'All meshes in this file ({len(keys):,})')
+        self.notes.setVisible(not browsing and bool(self.notes.toPlainText()))
+        mesh = self.selected_mesh()
+        for button in self.buttons:
+            button.setEnabled(mesh is not None)
+        if browsing and not self.files.topLevelItemCount():
+            hint = 'No Mesh assets indexed in this file. Search across the game using Type = Mesh.'
+        elif browsing:
+            hint = 'These meshes share a file with the GameObject. They may belong to other objects.'
+        else:
+            hint = 'Select a row with a linked mesh. An empty reference has no saved geometry to open.'
+        if mesh:
+            hint += f'   Selected mesh: {mesh.name}  #{mesh.path_id}  •  {mesh.cab}  •  local coordinates'
+        self.hint.setText(hint)
 
 
 class ModelWindow(QMainWindow):
@@ -1213,8 +1305,20 @@ class MainWindow(QMainWindow):
             'and use Restore Original.'
         )
 
-    def export(self, kind: str):
-        keys = self.selected_keys()
+    def hierarchy_action(self, db, mesh, mode):
+        if self.engine != 'Unity' or self.db != db:
+            QMessageBox.information(self, 'Game changed', 'Reopen this hierarchy from its original game.')
+            return
+        if any(w and w.isRunning() for w in (self.scanner, self.inspector, self.batch_worker, self.current_worker)):
+            QMessageBox.information(self, 'Operation in progress', 'Wait for the current operation to finish.')
+            return
+        if mode == 'preview':
+            self.preview_specific_asset(mesh)
+        else:
+            self.export(mode, asset=mesh)
+
+    def export(self, kind: str, *, asset=None):
+        keys = [asset] if asset is not None else self.selected_keys()
         if not keys:
             return
         bulk = len(keys) > 1
@@ -1363,7 +1467,9 @@ class MainWindow(QMainWindow):
             self.details.setPlainText(unreal_asset_details(key) + '\n\nIdentified objects:\n' +
                                       '\n'.join(f'{typ}  {name}' for _, typ, name in result[:120]))
         elif kind == 'hierarchy':
-            win = HierarchyWindow(key, result, warnings)
+            db = self.db
+            win = HierarchyWindow(key, result, warnings, db)
+            win.mesh_action.connect(lambda mesh, mode: self.hierarchy_action(db, mesh, mode))
             self.viewers.append(win)
             win.destroyed.connect(lambda *_: self._forget_viewer(win))
             win.show()

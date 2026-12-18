@@ -59,7 +59,7 @@ def is_container(path: Path) -> bool:
     name = path.name.lower()
     return (
         path.suffix.lower() in SUFFIXES
-        or name == "globalgamemanagers"
+        or name in {"globalgamemanagers", "unity default resources", "unity_builtin_extra"}
         or (name.startswith("level") and name[5:].isdigit())
     )
 
@@ -237,6 +237,22 @@ def query_assets(db_path: Path, search: str = "", typ: str = "All", limit: int =
             "ORDER BY name COLLATE NOCASE, type LIMIT ?", [*params, int(limit)]
         ).fetchall()
         return [AssetKey(**dict(r)) for r in rows], count
+    finally:
+        conn.close()
+
+
+def meshes_in_file(db_path: Path, key: AssetKey) -> list[AssetKey]:
+    """Other meshes in this exact serialized file. No relationship is implied."""
+    if not db_path.is_file():
+        return []
+    conn = connect_db(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT bundle,cab,path_id,type,name FROM assets "
+            "WHERE bundle=? AND cab=? AND type='Mesh' ORDER BY name COLLATE NOCASE, path_id",
+            (key.bundle, key.cab),
+        )
+        return [AssetKey(**dict(row)) for row in rows]
     finally:
         conn.close()
 
@@ -502,11 +518,20 @@ def decode_mesh(reader, materials=None) -> list[trimesh.Trimesh]:
 
 
 @dataclass(frozen=True)
+class MeshLink:
+    source: str
+    path_id: Optional[int]
+    asset: Optional[AssetKey] = None
+    issue: str = ""
+
+
+@dataclass(frozen=True)
 class HierarchyRow:
     depth: int
     name: str
     path_id: int
     components: tuple[str, ...]
+    meshes: tuple[MeshLink, ...] = ()
 
 
 class SceneExtractor:
@@ -520,9 +545,25 @@ class SceneExtractor:
         self.geometry_count = 0
         self.node_count = 0
         self.hierarchy: list[HierarchyRow] = []
+        self.empty_references: list[str] = []
 
     def _build_reader(self, key: AssetKey):
-        return self.resolver.lookup(key)
+        self._root_key = key
+        reader = self.resolver.lookup(key)
+        self._root_file = reader.assets_file
+        return reader
+
+    def _mesh_key(self, reader):
+        cab = unity_name(reader.assets_file.name)
+        # A local mesh belongs to the selected bundle even if several bundles
+        # contain identically named serialized files and identical Path IDs.
+        bundle = (self._root_key.bundle if reader.assets_file is self._root_file
+                  else self.resolver.cabs[cab])
+        try:
+            name = reader.peek_name()
+        except Exception:
+            name = None
+        return AssetKey(bundle, cab, reader.path_id, "Mesh", name or f"Mesh_{reader.path_id}")
 
     def _add_mesh(self, mesh_reader, label: str, unity_xform: np.ndarray, material_ptrs=None, renderer_reader=None):
         mats = None
@@ -531,10 +572,13 @@ class SceneExtractor:
         try:
             pieces = decode_mesh(mesh_reader, mats)
         except Exception as e:
-            self.messages.append(f"Failed mesh {label}: {type(e).__name__}: {e}")
-            return
+            issue = f"Failed mesh {label}: {type(e).__name__}: {e}"
+            self.messages.append(issue)
+            return issue
         if not pieces:
-            self.messages.append(f"{label}: the referenced mesh contains no readable triangles.")
+            issue = f"{label}: the referenced mesh contains no readable triangles."
+            self.messages.append(issue)
+            return issue
         for i, mesh in enumerate(pieces):
             idx = self.geometry_count
             self.scene.add_geometry(
@@ -544,6 +588,7 @@ class SceneExtractor:
                 transform=convert_transform(unity_xform),
             )
             self.geometry_count += 1
+        return ""
 
     def _visit_game_object(self, reader, parent_matrix, depth=0, *, hierarchy_only=False):
         if depth > 100 or self.node_count > 3000:
@@ -558,6 +603,7 @@ class SceneExtractor:
         obj_name = str(_attr(game_object, "m_Name", f"GameObject_{reader.path_id}"))
         components = []
         labels = []
+        links = []
         for pair in _attr(game_object, "m_Component", []) or []:
             try:
                 ptr = (pair[1] if isinstance(pair, (tuple, list))
@@ -573,15 +619,18 @@ class SceneExtractor:
             # Custom MonoBehaviour payloads can lack type trees. Reading just
             # the standard header then fails UnityPy's byte-count check.
             # Keep strict reads for geometry and never deserialize scripts.
-            if typ not in ("Transform", "RectTransform") and (
-                hierarchy_only or typ not in ("MeshFilter", "MeshRenderer", "SkinnedMeshRenderer")
-            ):
+            if typ not in ("Transform", "RectTransform", "MeshFilter", "SkinnedMeshRenderer",
+                           "MeshRenderer", "MeshCollider"):
+                continue
+            if hierarchy_only and typ == "MeshRenderer":
                 continue
             try:
                 components.append((typ, component_reader, component_reader.parse_as_object()))
             except Exception as e:
-                self.messages.append(f"{obj_name}: cannot read {typ} #{component_reader.path_id}: {e}")
-        self.hierarchy.append(HierarchyRow(depth, obj_name, reader.path_id, tuple(labels)))
+                source = f"{typ} #{component_reader.path_id}"
+                self.messages.append(f"{obj_name}: cannot read {source}: {e}")
+                if typ in ("MeshFilter", "SkinnedMeshRenderer", "MeshCollider"):
+                    links.append(MeshLink(source, None, issue=f"Unreadable component: {e}"))
         transform_info = next(((r, d) for typ, r, d in components if typ in ("Transform", "RectTransform")), None)
         own_matrix = parent_matrix
         if transform_info:
@@ -589,23 +638,43 @@ class SceneExtractor:
             own_matrix = parent_matrix @ local_transform(transform)
         mesh_renderer = next(((r, d) for typ, r, d in components if typ == "MeshRenderer"), None)
         for typ, owner, data in components:
-            if typ not in ("MeshFilter", "SkinnedMeshRenderer"):
+            if typ not in ("MeshFilter", "SkinnedMeshRenderer", "MeshCollider"):
                 continue
+            source = f"{typ} #{owner.path_id}"
             mesh_ptr = _attr(data, "m_Mesh")
-            if not _pptr_id(mesh_ptr):
+            mesh_id = _pptr_id(mesh_ptr)
+            if not mesh_id:
+                reason = ("No saved mesh assigned (m_Mesh Path ID 0)."
+                          if mesh_ptr is not None else "Mesh field unavailable.")
+                links.append(MeshLink(source, None, issue=reason))
+                if typ != "MeshCollider":
+                    self.empty_references.append(f"{obj_name}: {source}: {reason}")
+                continue
+            try:
+                mesh_reader = self.resolver.resolve(owner, mesh_ptr)
+                if mesh_reader.type.name != "Mesh":
+                    raise MissingAsset(f"Expected Mesh, found {mesh_reader.type.name}.")
+                mesh_key = self._mesh_key(mesh_reader)
+            except Exception as e:
+                links.append(MeshLink(source, mesh_id, issue=str(e)))
+                self.messages.append(f"{obj_name}: {source} mesh #{mesh_id}: {e}")
+                continue
+            # A collider is useful on its own but is not part of the visual model.
+            if hierarchy_only or typ == "MeshCollider":
+                links.append(MeshLink(source, mesh_id, mesh_key))
                 continue
             renderer_reader, renderer = ((owner, data) if typ == "SkinnedMeshRenderer"
                                          else mesh_renderer or (None, None))
             try:
-                mesh_reader = self.resolver.resolve(owner, mesh_ptr)
-                self._add_mesh(
-                    mesh_reader, obj_name, own_matrix,
-                    _attr(renderer, "m_Materials", []), renderer_reader,
-                )
-                if typ == "SkinnedMeshRenderer":
-                    self.messages.append("SkinnedMeshRenderer: static bind/rest-pose geometry only (no rig/animation).")
+                issue = self._add_mesh(mesh_reader, obj_name, own_matrix,
+                                       _attr(renderer, "m_Materials", []), renderer_reader)
             except Exception as e:
-                self.messages.append(f"{obj_name}: {typ} mesh #{_pptr_id(mesh_ptr)}: {e}")
+                issue = f"{obj_name}: {source} mesh #{mesh_id}: {e}"
+                self.messages.append(issue)
+            links.append(MeshLink(source, mesh_id, mesh_key, issue))
+            if not issue and typ == "SkinnedMeshRenderer":
+                self.messages.append("SkinnedMeshRenderer: static bind/rest-pose geometry only (no rig/animation).")
+        self.hierarchy.append(HierarchyRow(depth, obj_name, reader.path_id, tuple(labels), tuple(links)))
         if transform_info:
             trans_reader, transform = transform_info
             for child_ptr in _attr(transform, "m_Children", []) or []:
@@ -627,6 +696,7 @@ class SceneExtractor:
         warnings = list(dict.fromkeys(self.messages))
         if self.geometry_count:
             return "scene", self.scene, warnings
+        warnings.extend(self.empty_references)
         if not hierarchy_only:
             warnings.insert(0, "No 3D triangles were loaded. Showing the GameObject hierarchy.")
         return "hierarchy", self.hierarchy, warnings
@@ -648,14 +718,14 @@ class SceneExtractor:
         else:
             raise ValueError(f"{key.type} is not a 3D asset. Select a Mesh or GameObject.")
         if self.geometry_count == 0:
-            details = "\n".join(dict.fromkeys(self.messages))
+            details = "\n".join(dict.fromkeys(self.messages + self.empty_references))
             raise MissingAsset(
                 f"No triangles could be extracted from '{key.name}' ({key.type}) "
                 f"in {Path(key.bundle).name}.\n\n"
                 + (details or
                    "This object may be a prefab or metadata-only GameObject; "
                    "its visible meshes may live in other assets or be added at runtime.")
-                + "\n\nTry selecting Type = Mesh and searching for this object or car name. "
+                + "\n\nTry View hierarchy or Type = Mesh to look for separately stored geometry. "
                 "If dependent assets are missing, scan the game's complete Unity *_Data folder."
             )
         return self.scene, list(dict.fromkeys(self.messages))
@@ -733,7 +803,8 @@ def export_fbx(scene: trimesh.Scene, output: str | Path, blender_exe: str | Path
         raise FileNotFoundError(f"Blender not found: {blender}")
     target = Path(output)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="skaterxl_fbx_") as tmp:
+    # os.replace requires source and destination on the same volume.
+    with tempfile.TemporaryDirectory(prefix="meab_fbx_", dir=target.parent.resolve()) as tmp:
         input_glb = Path(tmp) / "source.glb"
         intermediate_fbx = Path(tmp) / "result.fbx"
         export_glb(scene, input_glb)
