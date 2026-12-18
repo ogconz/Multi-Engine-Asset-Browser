@@ -159,7 +159,7 @@ class TestCore(unittest.TestCase):
         with self.assertRaises(MissingAsset) as raised:
             SceneExtractor(BundleResolver(self.db)).extract(key)
         self.assertIn("cab-mesh", str(raised.exception))
-        self.assertIn("full SkaterXL_Data", str(raised.exception))
+        self.assertIn("complete Unity *_Data", str(raised.exception))
 
     def test_game_data_path_finds_parent(self):
         skater_data = self.root / "SkaterXL_Data"
@@ -167,6 +167,34 @@ class TestCore(unittest.TestCase):
         nested.mkdir(parents=True)
         self.assertTrue(game_data_path(nested).samefile(skater_data))
         self.assertTrue(game_data_path(self.root).samefile(skater_data))
+
+    def test_generic_unity_data_path_for_other_games(self):
+        game = self.root / "CarX Drift Racing Online 2"
+        data = game / "CarX Drift Racing Online 2_Data"
+        nested = data / "StreamingAssets" / "aa"
+        nested.mkdir(parents=True)
+        self.assertTrue(game_data_path(game).samefile(data))
+        self.assertTrue(game_data_path(data).samefile(data))
+        self.assertTrue(game_data_path(nested).samefile(data))
+
+    def test_generic_unity_data_path_ambiguous_keeps_selected_root(self):
+        game = self.root / "GameWithTwoLaunchers"
+        (game / "First_Data").mkdir(parents=True)
+        (game / "Second_Data").mkdir()
+        self.assertTrue(game_data_path(game).samefile(game))
+
+    def test_gameobject_without_triangles_has_game_neutral_guidance(self):
+        Indexer(self.root, self.db).scan()
+        key = next(x for x in query_assets(self.db, "ESAccel_L", "GameObject")[0] if x.name == "ESAccel_L")
+        # Remove the renderer component, leaving a transform-only GameObject.
+        cab = self.data[str(self.root / "gear_assets_mshoesesaccel.bundle")].assets[0]
+        cab.objects[20]._value.m_Component = [component(PPtr(0, 21))]
+        with self.assertRaises(MissingAsset) as raised:
+            SceneExtractor(BundleResolver(self.db)).extract(key)
+        message = str(raised.exception)
+        self.assertIn("Type = Mesh", message)
+        self.assertIn("Unity *_Data", message)
+        self.assertNotIn("SkaterXL_Data", message)
 
     def test_png_export_preserves_rgba_and_pixels(self):
         image = Image.new("RGBA", (64, 32), (14, 80, 216, 113))

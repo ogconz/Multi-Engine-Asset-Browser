@@ -1,7 +1,7 @@
-"""Read-only Skater XL Unity asset index, cross-bundle resolver, and static mesh export.
+"""Read-only Unity asset index, cross-container resolver, and static mesh export.
 
-The game files are never modified. Tested with mock UnityPy assets; real UnityPy and
-Windows graphical testing are required on the target installation.
+Skater XL is one supported example, not a required game directory. The game files
+are never modified. Offline mock tests do not guarantee compatibility with all Unity games.
 """
 from __future__ import annotations
 
@@ -33,15 +33,26 @@ def unity_name(name) -> str:
 
 
 def game_data_path(folder: str | Path) -> Path:
+    """Find a Unity game's *_Data directory without assuming a specific game.
+
+    The user can select either the installation root, its *_Data folder, or a
+    directory nested inside *_Data. With no unambiguous Unity data directory,
+    retain the selected root (for nonstandard Unity layouts).
+    """
     root = Path(folder).expanduser().resolve()
-    if (root / "SkaterXL_Data").is_dir():
-        return root / "SkaterXL_Data"
-    # If the user selects the nested AA/Windows folder, search upwards for the
-    # proper game-data root so CAB dependencies in other folders are included.
+    # An explicit *_Data selection (or a folder inside one) takes priority.
     for candidate in (root, *root.parents):
-        if candidate.name.lower() == "skaterxl_data" and candidate.is_dir():
+        if candidate.is_dir() and candidate.name.lower().endswith("_data"):
             return candidate
-    return root
+    if not root.is_dir():
+        return root
+    # Prefer the game's own *_Data folder over unrelated tools/launchers.
+    expected = f"{root.name}_data".lower()
+    matching = [d for d in root.iterdir() if d.is_dir() and d.name.lower() == expected]
+    if len(matching) == 1:
+        return matching[0]
+    candidates = [d for d in root.iterdir() if d.is_dir() and d.name.lower().endswith("_data")]
+    return candidates[0] if len(candidates) == 1 else root
 
 
 def is_container(path: Path) -> bool:
@@ -292,7 +303,7 @@ class BundleResolver:
         cab_norm = unity_name(cab)
         location = bundle_hint or self.cabs.get(cab_norm)
         if not location:
-            raise MissingAsset(f"Missing dependency: {cab}. Scan the full SkaterXL_Data directory.")
+            raise MissingAsset(f"Missing dependency: {cab}. Scan the game's complete Unity *_Data directory.")
         env = self.load_bundle(location)
         for file in env.assets:
             if unity_name(getattr(file, "name", "")) == cab_norm:
@@ -328,7 +339,7 @@ class BundleResolver:
                 raise MissingAsset(
                     f"Unresolved CAB: {name}\nMesh/object Path ID: {path_id}\n"
                     "The reference points outside the scanned assets. "
-                    "Choose the full SkaterXL_Data folder and scan again."
+                    "Choose the game's complete Unity *_Data folder and scan again."
                 )
             target_file = self.get_file(name)
         result = target_file.objects.get(path_id)
@@ -613,9 +624,13 @@ class SceneExtractor:
         if self.geometry_count == 0:
             details = "\n".join(dict.fromkeys(self.messages))
             raise MissingAsset(
-                "No triangles could be extracted from this asset.\n\n"
-                + (details or "This GameObject may be an empty/prefab-only hierarchy. ")
-                + "\n\nTip: scan the entire SkaterXL_Data folder, not only one bundle."
+                f"No triangles could be extracted from '{key.name}' ({key.type}) "
+                f"in {Path(key.bundle).name}.\n\n"
+                + (details or
+                   "This object may be a prefab or metadata-only GameObject; "
+                   "its visible meshes may live in other assets or be added at runtime.")
+                + "\n\nTry selecting Type = Mesh and searching for this object or car name. "
+                "If dependent assets are missing, scan the game's complete Unity *_Data folder."
             )
         return self.scene, list(dict.fromkeys(self.messages))
 
